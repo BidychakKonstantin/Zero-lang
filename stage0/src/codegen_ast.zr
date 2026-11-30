@@ -37,6 +37,9 @@ nat64 cg_str = 0
 nat64 cg_ret_type = 0
 nat64 cg_ret_ptr = 0
 
+// 1 while gen_binop_tail runs with the left operand already in rbx
+nat64 cg_nopop = 0
+
 // result of sym_lookup
 nat64 sy_type = 0
 nat64 sy_ptr = 0
@@ -60,6 +63,20 @@ labln(nat64 s, nat64 n) -> nat64 {
 labdef(nat64 s, nat64 n) -> nat64 {
     lab(s, n)
     ret ln(":")
+}
+
+// emits "pop rbx" unless the left operand is already in rbx
+pop_rbx() -> nat64 {
+    if cg_nopop == 1 {
+        ret 0
+    }
+    ret ln("    pop rbx")
+}
+
+// node whose code writes only rax (never touches rbx or the stack)
+is_simple(nat64 n) -> nat64 {
+    nat64 k = ast_kind[n]
+    ret k == TOK_ND_NUM || k == TOK_ND_CHAR || k == TOK_ND_BOOL || k == TOK_ND_NULL || k == TOK_ND_IDENT
 }
 
 str_eq(nat64 a, nat64 an, nat64 b, nat64 bn) -> nat64 {
@@ -352,7 +369,7 @@ gen_pop_args(nat64 count) -> nat64 {
 }
 
 gen_cmp(nat64 s) -> nat64 {
-    ln("    pop rbx")
+    pop_rbx()
     ln("    cmp rbx, rax")
     write_str("    ")
     write_str(s)
@@ -360,23 +377,24 @@ gen_cmp(nat64 s) -> nat64 {
     ret ln("    movzx rax, al")
 }
 
+// left operand is in rbx (or on the stack), right operand is in rax
 gen_binop_tail(nat64 op) -> nat64 {
     if op == TOK_PLUS {
-        ln("    pop rbx")
+        pop_rbx()
         ret ln("    add rax, rbx")
     }
     if op == TOK_MINUS {
-        ln("    pop rbx")
+        pop_rbx()
         ln("    mov rcx, rax")
         ln("    mov rax, rbx")
         ret ln("    sub rax, rcx")
     }
     if op == TOK_STAR {
-        ln("    pop rbx")
+        pop_rbx()
         ret ln("    imul rax, rbx")
     }
     if op == TOK_SLASH {
-        ln("    pop rbx")
+        pop_rbx()
         ln("    xchg rax, rbx")
         ln("    xor rdx, rdx")
         ret ln("    div rbx")
@@ -400,7 +418,7 @@ gen_binop_tail(nat64 op) -> nat64 {
         ret gen_cmp("setge")
     }
     if op == TOK_ANDAND {
-        ln("    pop rbx")
+        pop_rbx()
         ln("    test rax, rax")
         ln("    setne al")
         ln("    test rbx, rbx")
@@ -409,14 +427,14 @@ gen_binop_tail(nat64 op) -> nat64 {
         ret ln("    movzx rax, al")
     }
     if op == TOK_OROR {
-        ln("    pop rbx")
+        pop_rbx()
         ln("    or rax, rbx")
         ln("    test rax, rax")
         ln("    setne al")
         ret ln("    movzx rax, al")
     }
     if op == TOK_REMAINDER {
-        ln("    pop rbx")
+        pop_rbx()
         ln("    xchg rax, rbx")
         ln("    xor rdx, rdx")
         ln("    div rbx")
@@ -648,6 +666,14 @@ gen_expr(nat64 node) -> nat64 {
     }
     if kind == TOK_ND_BINOP {
         gen_expr(ast_a[node])
+        if is_simple(ast_b[node]) == 1 {
+            ln("    mov rbx, rax")
+            gen_expr(ast_b[node])
+            cg_nopop = 1
+            nat64 br = gen_binop_tail(ast_c[node])
+            cg_nopop = 0
+            ret br
+        }
         ln("    push rax")
         gen_expr(ast_b[node])
         ret gen_binop_tail(ast_c[node])
@@ -656,6 +682,53 @@ gen_expr(nat64 node) -> nat64 {
         ret gen_call(node)
     }
     ret 0
+}
+
+jcc_inv(nat64 op) -> nat64 {
+    if op == TOK_EQEQ {
+        ret write_str("    jne ")
+    }
+    if op == TOK_NOTEQ {
+        ret write_str("    je ")
+    }
+    if op == TOK_LT {
+        ret write_str("    jge ")
+    }
+    if op == TOK_GT {
+        ret write_str("    jle ")
+    }
+    if op == TOK_LTE {
+        ret write_str("    jg ")
+    }
+    ret write_str("    jl ")
+}
+
+is_cmp(nat64 op) -> nat64 {
+    ret op == TOK_EQEQ || op == TOK_NOTEQ || op == TOK_LT || op == TOK_GT || op == TOK_LTE || op == TOK_GTE
+}
+
+gen_cond(nat64 c, nat64 s, nat64 n) -> nat64 {
+    if ast_kind[c] == TOK_ND_BINOP {
+        nat64 op = ast_c[c]
+        if is_cmp(op) == 1 {
+            gen_expr(ast_a[c])
+            if is_simple(ast_b[c]) == 1 {
+                ln("    mov rbx, rax")
+                gen_expr(ast_b[c])
+            } else {
+                ln("    push rax")
+                gen_expr(ast_b[c])
+                ln("    pop rbx")
+            }
+            ln("    cmp rbx, rax")
+            jcc_inv(op)
+            ret labln(s, n)
+        }
+    }
+    gen_expr(c)
+    ln("    test rax, rax")
+    write_str("    jz ")
+    ret labln(s, n)
 }
 
 gen_truncate() -> nat64 {
@@ -770,23 +843,21 @@ gen_stmt(nat64 node) -> nat64 {
         ret emit_nl()
     }
     if kind == TOK_ND_IF {
-        gen_expr(ast_a[node])
         nat64 lb = cg_label
         cg_label = cg_label + 1
-        ln("    test rax, rax")
-        labln("    jz L_if_else_", lb)
+        gen_cond(ast_a[node], "L_if_else_", lb)
         cg_nest = cg_nest + 1
         gen_block(ast_b[node])
-        if ast_c[node] != 0 {
-            labln("    jmp L_if_end_", lb)
-            labdef("L_if_else_", lb)
-            gen_block(ast_c[node])
-        } else {
-            labdef("L_if_else_", lb)
-        }
-        cg_nest = cg_nest - 1
-        ret labdef("L_if_end_", lb)
+    if ast_c[node] != 0 {
+        labln("    jmp L_if_end_", lb)
+        labdef("L_if_else_", lb)
+        gen_block(ast_c[node])
+    } else {
+        labdef("L_if_else_", lb)
     }
+    cg_nest = cg_nest - 1
+    ret labdef("L_if_end_", lb)
+}
     if kind == TOK_ND_REPCOUNT {
         nat64 lb = cg_label
         cg_label = cg_label + 1
@@ -806,18 +877,16 @@ gen_stmt(nat64 node) -> nat64 {
         ret ln("    add rsp, 8")
     }
     if kind == TOK_ND_REPCOND {
-        nat64 lb = cg_label
-        cg_label = cg_label + 1
-        labdef("L_rep_start_", lb)
-        gen_expr(ast_a[node])
-        ln("    test rax, rax")
-        labln("    jz L_rep_end_", lb)
-        cg_nest = cg_nest + 1
-        gen_block(ast_b[node])
-        cg_nest = cg_nest - 1
-        labln("    jmp L_rep_start_", lb)
-        ret labdef("L_rep_end_", lb)
-    }
+       nat64 lb = cg_label
+       cg_label = cg_label + 1
+       labdef("L_rep_start_", lb)
+       gen_cond(ast_a[node], "L_rep_end_", lb)
+       cg_nest = cg_nest + 1
+       gen_block(ast_b[node])
+       cg_nest = cg_nest - 1
+       labln("    jmp L_rep_start_", lb)
+       ret labdef("L_rep_end_", lb)
+    }  
     if kind == TOK_ND_RETURN {
         if ast_a[node] == 0 {
             ln("    mov rax, 0")

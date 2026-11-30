@@ -56,6 +56,22 @@ fold_binop(nat64 id) -> nat64 {
     if ast_kind[r] != TOK_ND_NUM {
         ret 0
     }
+    nat64 v = ast_a[l]
+
+     if v == 0
+     {
+        if r == TOK_PLUS || r == TOK_MINUS
+        {
+            ret gen_expr(ast_a[id])
+        } 
+     }
+     if v == 1
+     {
+        if r == TOK_STAR || r == TOK_SLASH
+        {
+            ret gen_expr(ast_a[id])
+        }
+     }
     nat64 res = fold_calc(ast_c[id], ast_a[l], ast_a[r])
     if fold_ok == 1 {
         ast_kind[id] = TOK_ND_NUM
